@@ -264,6 +264,31 @@ class Bot:
                 sell_pending.add(mint)
 
         def send(order, quote_sol=0.0):
+            # Defence in depth at the point of ordering (strategy
+            # parameters unchanged): a buy may never push the book past
+            # the position-count ceiling (protocol cap, and at most
+            # MAX_MAIN mains + MAX_PROBES probes) or the total-exposure
+            # ceiling (MAX_EXPOSURE_SOL plus the probe allowance).
+            # Sells are never blocked, so exits always land.
+            if order["side"] == "buy":
+                book = set(self.positions) | set(self.held) | set(self.probes)
+                per_mint = {}
+                for mint, (_tokens, cost) in self.positions.items():
+                    per_mint[mint] = max(per_mint.get(mint, 0.0), cost)
+                for mint, h in self.held.items():
+                    per_mint[mint] = max(per_mint.get(mint, 0.0), h.invested)
+                for side, mint, quote in self.pending.values():
+                    if side == "buy":
+                        book.add(mint)
+                        per_mint[mint] = max(per_mint.get(mint, 0.0), quote)
+                count_cap = min(self.caps.get("max_open_positions",
+                                              MAX_MAIN + MAX_PROBES),
+                                MAX_MAIN + MAX_PROBES)
+                if order["mint"] not in book and len(book) >= count_cap:
+                    return False
+                exposure_cap = MAX_EXPOSURE_SOL + MAX_PROBES * PROBE_SOL
+                if sum(per_mint.values()) + quote_sol > exposure_cap + 1e-9:
+                    return False
             cid = "o%d" % self.next_id
             self.next_id += 1
             amount_key = "quote_lamports" if order["side"] == "buy" else "token_amount"
@@ -275,6 +300,7 @@ class Bot:
             pending_mints[order["mint"]] = pending_mints.get(order["mint"], 0) + 1
             if order["side"] == "sell":
                 sell_pending.add(order["mint"])
+            return True
 
         # 1) Exits.
         for mint in list(self.held):
@@ -351,8 +377,10 @@ class Bot:
             if amount < MIN_BUY_SOL:
                 continue
             lamports = int(amount * LAMPORTS)
-            send({"side": "buy", "mint": mint, "quote_lamports": str(lamports),
-                  "max_slippage_bps": BUY_SLIP_BPS}, lamports / LAMPORTS)
+            if not send({"side": "buy", "mint": mint,
+                         "quote_lamports": str(lamports),
+                         "max_slippage_bps": BUY_SLIP_BPS}, lamports / LAMPORTS):
+                continue
             t.entered = True
             self.held[mint] = Held(now, lamports / LAMPORTS)
             free -= lamports / LAMPORTS + self.tx_sol
@@ -382,8 +410,10 @@ class Bot:
                     if free < PROBE_SOL + 2 * self.tx_sol:
                         break
                     lamports = int(PROBE_SOL * LAMPORTS)
-                    send({"side": "buy", "mint": mint, "quote_lamports": str(lamports),
-                          "max_slippage_bps": BUY_SLIP_BPS}, PROBE_SOL)
+                    if not send({"side": "buy", "mint": mint,
+                                 "quote_lamports": str(lamports),
+                                 "max_slippage_bps": BUY_SLIP_BPS}, PROBE_SOL):
+                        break
                     self.probes[mint] = False
                     free -= PROBE_SOL + self.tx_sol
                     slots_left -= 1
@@ -397,13 +427,21 @@ def main():
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
         kind = msg.get("type")
         if kind == "hello":
             bot = Bot(msg)
         elif kind == "batch":
+            # A batch arriving before hello gets an empty-orders reply
+            # (echoing its seq) instead of crashing or staying silent.
             orders = bot.on_batch(msg) if bot is not None else []
-            out.write(json.dumps({"type": "reply", "seq": msg["seq"], "orders": orders},
+            out.write(json.dumps({"type": "reply", "seq": msg.get("seq", 0),
+                                  "orders": orders},
                                  separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
